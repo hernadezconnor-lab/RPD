@@ -1,113 +1,207 @@
-name: RDP
+name: iOS IPA
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - "Assets/**"
+      - "Packages/**"
+      - "ProjectSettings/**"
+      - "ios-build/**"
+      - ".github/workflows/ios.yml"
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  secure-rdp:
-    runs-on: windows-latest
-    timeout-minutes: 3600
-
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      has-license: ${{ steps.check.outputs.has }}
     steps:
-      - name: Configure Core RDP Settings
-        run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
-
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
-          Restart-Service -Name TermService -Force
-
-      - name: Create RDP User with Secure Password
+      - id: check
         run: |
-          Add-Type -AssemblyName System.Security
-          $charSet = @{
-              Upper   = [char[]](65..90)      # A-Z
-              Lower   = [char[]](97..122)     # a-z
-              Number  = [char[]](48..57)      # 0-9
-              Special = ([char[]](33..47) + [char[]](58..64) +
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
-          }
-          $rawPassword = @()
-          $rawPassword += $charSet.Upper | Get-Random -Count 4
-          $rawPassword += $charSet.Lower | Get-Random -Count 4
-          $rawPassword += $charSet.Number | Get-Random -Count 4
-          $rawPassword += $charSet.Special | Get-Random -Count 4
-          $password = -join ($rawPassword | Sort-Object { Get-Random })
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "Skyro" -Password $securePass -AccountNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "Skyro"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Skyro"
-          
-          echo "RDP_CREDS=User: Skyro | Password: $password" >> $env:GITHUB_ENV
-          
-          if (-not (Get-LocalUser -Name "Skyro")) {
-              Write-Error "User creation failed"
-              exit 1
-          }
+          if [ -n "${{ secrets.UNITY_LICENSE }}" ] || [ -n "${{ secrets.UNITY_SERIAL }}" ]; then
+            echo "has=true" >> $GITHUB_OUTPUT
+          else
+            echo "has=false" >> $GITHUB_OUTPUT
+          fi
 
-      - name: Install Tailscale
-        run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-          
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+      - name: Cache Library
+        if: steps.check.outputs.has == 'true'
+        uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-iOS-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: Library-iOS-
 
-      - name: Establish Tailscale Connection
+      - name: Write ios export script
+        if: steps.check.outputs.has == 'true'
         run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-          
-          # Wait for Tailscale to assign an IP
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
-          }
-          
-          if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
-          }
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-      
-      - name: Verify RDP Accessibility
-        run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
-          }
-          Write-Host "TCP connectivity successful!"
+          mkdir -p Assets/Editor
+          cat > Assets/Editor/CIBuild.cs <<'EOF'
+          using UnityEditor;
+          using UnityEditor.Build.Reporting;
+          using System.IO;
 
-      - name: Maintain Connection
-        run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: Skyro"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-          Write-Host "==================`n"
-          
-          # Keep runner active indefinitely (or until manually cancelled)
-          while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
-              Start-Sleep -Seconds 300
+          public static class CIBuild
+          {
+              [MenuItem("Build/iOS")]
+              public static void IOS()
+              {
+                  var scenes = new System.Collections.Generic.List<string>();
+                  foreach (var s in EditorBuildSettings.scenes) if (s.enabled) scenes.Add(s.path);
+                  if (scenes.Count == 0)
+                      foreach (var g in AssetDatabase.FindAssets("t:Scene", new[] { "Assets" }))
+                          scenes.Add(AssetDatabase.GUIDToAssetPath(g));
+
+                  EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.iOS, BuildTarget.iOS);
+                  PlayerSettings.SetScriptingBackend(BuildTargetGroup.iOS, ScriptingImplementation.IL2CPP);
+                  PlayerSettings.SetArchitecture(BuildTargetGroup.iOS, 1);
+                  var opts = new BuildPlayerOptions
+                  {
+                      scenes = scenes.ToArray(),
+                      locationPathName = "build/ios",
+                      target = BuildTarget.iOS,
+                      options = BuildOptions.None
+                  };
+                  var r = BuildPipeline.BuildPlayer(opts);
+                  if (r.summary.result != BuildResult.Succeeded) EditorApplication.Exit(1);
+              }
           }
+          EOF
+
+      - uses: game-ci/unity-builder@v4
+        if: steps.check.outputs.has == 'true'
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        with:
+          unityVersion: 6000.6.12f1
+          targetPlatform: iOS
+          buildMethod: CIBuild.IOS
+          buildsPath: build
+          allowDirtyBuild: true
+
+      - name: Pack exported Xcode
+        if: steps.check.outputs.has == 'true'
+        run: |
+          mkdir -p artifact
+          tar cJf artifact/ios.tar.xz -C build/ios .
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.has == 'true'
+        with:
+          name: ios-export
+          path: artifact/ios.tar.xz
+
+  build:
+    needs: export
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    env:
+      EOS_CONFIG: ${{ secrets.EOS_CONFIG }}
+      HAS_EXPORT: ${{ needs.export.outputs.has-license }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: /ios-build/
+          sparse-checkout-cone-mode: false
+
+      - name: Newest Xcode
+        run: |
+          x=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
+          sudo xcode-select -s "$x"
+          xcodebuild -version
+
+      - name: Pick Xcode project
+        run: |
+          if [ "$HAS_EXPORT" = "true" ]; then
+            echo "Using fresh export"
+          else
+            echo "::warning::No UNITY_LICENSE/SERIAL secret — falling back to pinned ios-build tarballs (your Assets changes won't be in the IPA)"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: env.HAS_EXPORT == 'true'
+        with:
+          name: ios-export
+          path: dl
+
+      - name: Unpack Xcode project
+        run: |
+          if [ "$HAS_EXPORT" = "true" ] && [ -f dl/ios.tar.xz ]; then
+            mkdir -p ios
+            tar xJf dl/ios.tar.xz -C ios
+          else
+            cat ios-build/project.tar.xz.* | tar xJ
+          fi
+
+      - name: Get Unity and EOS libraries
+        run: |
+          curl -fsSL -o u.txz https://download.unity3d.com/download_unity/ab2f669eaf9f/LinuxEditorTargetInstaller/UnitySetup-iOS-Support-for-Editor-6000.6.12f1.tar.xz
+          mkdir u && tar xJf u.txz -C u
+          I=$(find u -type d -name iOSSupport | head -1)
+          cp -R "$I/Trampoline/Frameworks/UnityRuntime/UnityRuntime.framework" ios/Frameworks/
+          cp -R "$I/il2cpp" ios/Il2CppOutputProject/IL2CPP
+          touch ios/Il2CppOutputProject/IL2CPP/il2cpp_root
+          curl -fsSL -o e.tgz https://github.com/EOS-Contrib/eos_plugin_for_unity/releases/download/v6.3.1/com.playeveryware.eos-6.3.1.tgz
+          mkdir e && tar xzf e.tgz -C e package/Runtime/iOS
+          F=e/package/Runtime/iOS/EOSSDK.framework
+          echo "c89ce29badafd8e5823a53bb61908702d118323ac11ca96721974862d45752e8  $F/EOSSDK" | shasum -a 256 -c
+          find "$F" -name '*.meta' -delete
+          mkdir -p ios/Frameworks/com.playeveryware.eos/Runtime/iOS
+          cp -R "$F" ios/Frameworks/com.playeveryware.eos/Runtime/iOS/
+
+      - name: Server config
+        run: |
+          if [ -n "$EOS_CONFIG" ]; then
+            echo "$EOS_CONFIG" | base64 -D | tar xz -C ios/Data/Raw
+          else
+            echo "::warning::EOS_CONFIG is missing, so online play will not work"
+          fi
+
+      - name: Xcode build
+        run: |
+          set -o pipefail
+          cd ios
+          chmod +x *.sh 2>/dev/null || true
+          chmod -R +x Il2CppOutputProject/IL2CPP/build 2>/dev/null || true
+          if [ -f Podfile ]; then pod install; T="-workspace Unity-iPhone.xcworkspace"; else T="-project Unity-iPhone.xcodeproj"; fi
+          xcodebuild $T -scheme Unity-iPhone -configuration Release -sdk iphoneos \
+            -derivedDataPath dd CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build > ../xcode.log 2>&1 || { grep -E "error:|fatal|Undefined|ld:" ../xcode.log | sort -u | head -60; tail -40 ../xcode.log; exit 1; }
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R ios/dd/Build/Products/Release-iphoneos/*.app Payload/
+          A=$(ls -d Payload/*.app)
+          rm -rf "$A/Frameworks/UnityRuntime.framework"
+          codesign --remove-signature "$A/Frameworks/EOSSDK.framework/EOSSDK" 2>/dev/null || true
+          chmod 755 "$A"/Frameworks/*/EOSSDK "$A"/Frameworks/*/UnityFramework 2>/dev/null || true
+          find "$A" -name _CodeSignature -prune -exec rm -rf {} +
+          plutil -replace CFBundleVersion -string 1 "$A/Info.plist"
+          if otool -L "$A/"* "$A/Frameworks/UnityFramework.framework/UnityFramework" 2>/dev/null | grep UnityRuntime; then exit 1; fi
+          zip -qryX TheNeverEndingWar.ipa Payload
+          ls -lh TheNeverEndingWar.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TheNeverEndingWar-ipa
+          path: TheNeverEndingWar.ipa
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xcode-log
+          path: xcode.log
+          if-no-files-found: ignore
